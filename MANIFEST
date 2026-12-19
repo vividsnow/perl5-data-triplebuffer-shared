@@ -14,6 +14,9 @@ t/01-basic.t
 t/02-sharing.t
 t/03-pdl.t
 t/04-recover.t
+t/05-layout-fields.t
+t/06-layout-format.t
+t/07-layout-publish.t
 triplebuffer.h
 xt/asan.t
 xt/kwalitee.t

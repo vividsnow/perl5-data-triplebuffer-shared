@@ -26,7 +26,10 @@
 
 #define TB_MAGIC        0x46425554U
 #define TB_VERSION      1
+#define TB_STRUCT_VERSION 2
 #define TB_MAX_DIMS     8
+#define TB_MAX_FIELDS   4096
+#define TB_MAX_NAME     255
 #define TB_MAX_SLOTS    64
 #define TB_READER_SLOTS 1024
 #define TB_MAX_BYTES    (UINT64_C(1) << 40)
@@ -58,8 +61,19 @@ typedef struct {
     uint64_t seq, writer, owner_epoch;
     uint64_t claims_failed, recoveries;
     uint32_t pub_wake, slot_wake;
-    uint8_t reserved[112];
+    uint64_t frame_bytes;
+    uint32_t nfields;
+    uint8_t reserved[100];
 } TbHeader;
+
+typedef struct {
+    uint64_t shape[TB_MAX_DIMS];
+    uint64_t offset, bytes;
+    char name[TB_MAX_NAME + 1];
+    uint16_t name_len;
+    uint8_t dtype, ndim;
+    uint32_t reserved;
+} TbField;
 
 typedef struct {
     uint64_t seq;
@@ -80,6 +94,8 @@ typedef struct {
 typedef struct {
     TbLayout layout;
     size_t frame_bytes, stride, data_off, total_size;
+    uint32_t nfields;
+    TbField *fields;
 } TbGeometry;
 
 typedef struct {
@@ -102,6 +118,7 @@ typedef struct {
 
 _Static_assert(sizeof(TbHeader) == 256, "TbHeader layout changed");
 _Static_assert(sizeof(TbFrame) == 16 && sizeof(TbReader) == 16, "TbShared layout changed");
+_Static_assert(sizeof(TbField) == 344, "TbField layout changed");
 
 static uint32_t tb_fork_gen = 1;
 static pthread_once_t tb_atfork_once = PTHREAD_ONCE_INIT;
@@ -132,8 +149,62 @@ static int tb_dtype_from_name(const char *name, size_t len) {
     return -1;
 }
 
-static int tb_geometry(TbGeometry *geo, const TbLayout *layout, char *errbuf) {
-    if (layout->dtype >= TB_NTYPES || !layout->ndim || layout->ndim > TB_MAX_DIMS) {
+static const TbField *tb_find_field(const TbGeometry *geo, uint32_t limit,
+                                    const char *name, size_t len) {
+    for (uint32_t i = 0; i < limit; i++) {
+        const TbField *f = &geo->fields[i];
+        if (f->name_len == len && !memcmp(f->name, name, len)) return f;
+    }
+    return NULL;
+}
+
+static size_t tb_align(size_t bytes, size_t align) {
+    return (bytes + align - 1) & ~(align - 1);
+}
+
+static size_t tb_array_bytes(uint32_t dtype, uint32_t ndim, const uint64_t *shape) {
+    uint64_t bytes = tb_itemsize_tab[dtype];
+    for (uint32_t i = 0; i < ndim; i++) {
+        if (!shape[i] || shape[i] > TB_MAX_BYTES / bytes) return 0;
+        bytes *= shape[i];
+    }
+    return (size_t)bytes;
+}
+
+static size_t tb_struct_bytes(TbGeometry *geo, int validate, char *errbuf) {
+    size_t end = 0;
+    for (uint32_t i = 0; i < geo->nfields; i++) {
+        TbField *f = &geo->fields[i];
+        if (f->dtype >= TB_NTYPES || f->ndim > TB_MAX_DIMS ||
+            !f->name_len || f->name_len > TB_MAX_NAME || memchr(f->name, 0, f->name_len)) {
+            TB_ERR("invalid field descriptor");
+            return 0;
+        }
+        if (tb_find_field(geo, i, f->name, f->name_len)) {
+            TB_ERR("duplicate field '%.*s'", (int)f->name_len, f->name);
+            return 0;
+        }
+        size_t offset = tb_align(end, 64);
+        size_t bytes = tb_array_bytes(f->dtype, f->ndim, f->shape);
+        if (!bytes || bytes > TB_MAX_BYTES - offset) {
+            TB_ERR("invalid shape or frame size overflow for '%.*s'", (int)f->name_len, f->name);
+            return 0;
+        }
+        if (validate && (f->offset != offset || f->bytes != bytes)) {
+            TB_ERR("invalid field offset or size for '%.*s'", (int)f->name_len, f->name);
+            return 0;
+        }
+        f->offset = offset;
+        f->bytes = bytes;
+        end = offset + bytes;
+    }
+    return end;
+}
+
+static int tb_geometry(TbGeometry *geo, int validate, char *errbuf) {
+    const TbLayout *layout = &geo->layout;
+    if (!geo->nfields &&
+        (layout->dtype >= TB_NTYPES || !layout->ndim || layout->ndim > TB_MAX_DIMS)) {
         TB_ERR("invalid dtype or shape");
         return 0;
     }
@@ -145,49 +216,52 @@ static int tb_geometry(TbGeometry *geo, const TbLayout *layout, char *errbuf) {
         TB_ERR("keep must be between 1 and slots - 2");
         return 0;
     }
-    uint64_t bytes = tb_itemsize_tab[layout->dtype];
-    for (uint32_t i = 0; i < layout->ndim; i++) {
-        uint64_t dim = layout->shape[i];
-        if (!dim || dim > TB_MAX_BYTES / bytes) {
+    size_t bytes;
+    if (geo->nfields) {
+        bytes = tb_struct_bytes(geo, validate, errbuf);
+        if (!bytes) return 0;
+    } else {
+        bytes = tb_array_bytes(layout->dtype, layout->ndim, layout->shape);
+        if (!bytes) {
             TB_ERR("invalid shape or frame size overflow");
             return 0;
         }
-        bytes *= dim;
     }
     size_t align = 64;
     if (bytes >= 4096) {
         long page = sysconf(_SC_PAGESIZE);
-        if (page < 64 || (page & (page - 1))) {
+        if (page < 64 || (uint64_t)page > TB_MAX_BYTES || (page & (page - 1))) {
             TB_ERR("invalid page size");
             return 0;
         }
         align = (size_t)page;
     }
-    size_t stride = ((size_t)bytes + align - 1) & ~(align - 1);
-    size_t data_off = (sizeof(TbShared) + align - 1) & ~(align - 1);
+    size_t stride = tb_align(bytes, align);
+    size_t data_off = tb_align(sizeof(TbShared) + geo->nfields * sizeof(TbField), align);
     if (stride > (TB_MAX_BYTES - data_off) / layout->slots) {
         TB_ERR("buffer size overflow");
         return 0;
     }
-    geo->layout = *layout;
-    geo->frame_bytes = (size_t)bytes;
+    geo->frame_bytes = bytes;
     geo->stride = stride;
     geo->data_off = data_off;
     geo->total_size = data_off + stride * layout->slots;
     return 1;
 }
 
-static int tb_secure_open(const char *path, mode_t mode, char *errbuf) {
+static int tb_secure_open(const char *path, mode_t mode, int create, char *errbuf) {
     for (int attempt = 0; attempt < 100; attempt++) {
-        int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-        if (fd >= 0) return fd;
-        if (errno != EEXIST) {
-            TB_ERR("create %s: %s", path, strerror(errno));
-            return -1;
+        if (create) {
+            int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+            if (fd >= 0) return fd;
+            if (errno != EEXIST) {
+                TB_ERR("create %s: %s", path, strerror(errno));
+                return -1;
+            }
         }
-        fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) return fd;
-        if (errno == ENOENT) continue;
+        if (create && errno == ENOENT) continue;
         TB_ERR("open %s: %s", path, strerror(errno));
         return -1;
     }
@@ -225,10 +299,39 @@ static int tb_size_file(int fd, size_t size, char *errbuf) {
 
 static void tb_init(TbShared *shared, const TbGeometry *geo) {
     memset(shared, 0, sizeof *shared);
-    shared->hdr.version = TB_VERSION;
+    shared->hdr.version = geo->nfields ? TB_STRUCT_VERSION : TB_VERSION;
     shared->hdr.layout = geo->layout;
     shared->hdr.total_size = geo->total_size;
+    if (geo->nfields) {
+        shared->hdr.frame_bytes = geo->frame_bytes;
+        shared->hdr.nfields = geo->nfields;
+        memcpy(shared + 1, geo->fields, geo->nfields * sizeof(TbField));
+    }
     __atomic_store_n(&shared->hdr.magic, TB_MAGIC, __ATOMIC_RELEASE);
+}
+
+static int tb_copy_fields(TbGeometry *geo, const void *fields, char *errbuf) {
+    size_t bytes = geo->nfields * sizeof(TbField);
+    geo->fields = malloc(bytes);
+    if (!geo->fields) {
+        TB_ERR("out of memory");
+        return 0;
+    }
+    memcpy(geo->fields, fields, bytes);
+    return 1;
+}
+
+static int tb_same_geometry(const TbGeometry *a, const TbGeometry *b) {
+    if (a->nfields != b->nfields) return 0;
+    if (!a->nfields) return !memcmp(&a->layout, &b->layout, sizeof a->layout);
+    if (a->layout.slots != b->layout.slots || a->layout.keep != b->layout.keep) return 0;
+    for (uint32_t i = 0; i < a->nfields; i++) {
+        const TbField *x = &a->fields[i], *y = &b->fields[i];
+        if (x->dtype != y->dtype || x->ndim != y->ndim || x->name_len != y->name_len ||
+            memcmp(x->name, y->name, x->name_len) ||
+            memcmp(x->shape, y->shape, x->ndim * sizeof(uint64_t))) return 0;
+    }
+    return 1;
 }
 
 static TbHandle *tb_setup(TbShared *shared, const TbGeometry *geo, const char *path,
@@ -260,14 +363,27 @@ static TbHandle *tb_setup(TbShared *shared, const TbGeometry *geo, const char *p
 
 static int tb_validate(TbShared *shared, size_t map_size, TbGeometry *geo, char *errbuf) {
     TbHeader *hdr = &shared->hdr;
-    if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) != TB_MAGIC ||
-        hdr->version != TB_VERSION || hdr->total_size != map_size) {
+    uint32_t magic = __atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE);
+    uint32_t version = hdr->version;
+    if (magic != TB_MAGIC || (version != TB_VERSION && version != TB_STRUCT_VERSION) ||
+        hdr->total_size != map_size) {
         TB_ERR("invalid triple buffer file");
         return 0;
     }
-    TbLayout layout = hdr->layout;
-    if (!tb_geometry(geo, &layout, errbuf)) return 0;
-    if (geo->total_size != map_size) {
+    geo->layout = hdr->layout;
+    uint64_t frame_bytes = 0;
+    if (version == TB_STRUCT_VERSION) {
+        geo->nfields = hdr->nfields;
+        frame_bytes = hdr->frame_bytes;
+        if (!geo->nfields || geo->nfields > TB_MAX_FIELDS ||
+            geo->nfields > (map_size - sizeof(TbShared)) / sizeof(TbField)) {
+            TB_ERR("invalid field table size");
+            return 0;
+        }
+        if (!tb_copy_fields(geo, shared + 1, errbuf)) return 0;
+    }
+    if (!tb_geometry(geo, 1, errbuf)) return 0;
+    if (geo->total_size != map_size || (geo->nfields && geo->frame_bytes != frame_bytes)) {
         TB_ERR("invalid triple buffer size");
         return 0;
     }
@@ -282,13 +398,14 @@ static TbHandle *tb_map(int fd, size_t size, const char *path, const TbGeometry 
         TB_ERR("mmap: %s", strerror(errno));
         return NULL;
     }
-    TbGeometry geo;
+    TbGeometry geo = {0};
     int owned_fd = -1;
     if (init) {
         geo = *requested;
+        if (geo.nfields && !tb_copy_fields(&geo, requested->fields, errbuf)) goto fail;
     } else {
         if (!tb_validate(shared, size, &geo, errbuf)) goto fail;
-        if (requested && memcmp(&geo.layout, &requested->layout, sizeof geo.layout) != 0) {
+        if (requested && !tb_same_geometry(&geo, requested)) {
             TB_ERR("triple buffer geometry mismatch");
             goto fail;
         }
@@ -308,13 +425,18 @@ static TbHandle *tb_map(int fd, size_t size, const char *path, const TbGeometry 
 fail:
     if (owned_fd >= 0) close(owned_fd);
     munmap(shared, size);
+    free(geo.fields);
     return NULL;
 }
 
 static TbHandle *tb_create(const char *path, const TbGeometry *geo, mode_t mode,
                            int auto_notify, char *errbuf) {
-    if (!path) return tb_map(-1, geo->total_size, NULL, geo, 1, auto_notify, errbuf);
-    int fd = tb_secure_open(path, mode, errbuf);
+    if (!path) {
+        if (geo) return tb_map(-1, geo->total_size, NULL, geo, 1, auto_notify, errbuf);
+        TB_ERR("dtype and shape or layout required for an anonymous buffer");
+        return NULL;
+    }
+    int fd = tb_secure_open(path, mode, geo != NULL, errbuf);
     if (fd < 0) return NULL;
 
     struct stat st;
@@ -342,6 +464,10 @@ static TbHandle *tb_create(const char *path, const TbGeometry *geo, mode_t mode,
         init = magic == 0;
     }
     if (init) {
+        if (!geo) {
+            TB_ERR("%s: dtype and shape or layout required to initialize buffer", path);
+            goto done;
+        }
         if (st.st_uid != geteuid() || fchmod(fd, mode) != 0) {
             TB_ERR("%s: refusing to initialize file not owned by us", path);
             goto done;
@@ -638,6 +764,7 @@ static void tb_destroy(TbHandle *h) {
     if (h->notify_fd >= 0) close(h->notify_fd);
     if (h->backing_fd >= 0) close(h->backing_fd);
     munmap(h->shared, h->geo.total_size);
+    free(h->geo.fields);
     free(h->path);
     free(h);
 }

@@ -43,20 +43,30 @@ static Core *tb_boot_pdl(pTHX) {
 }
 #endif
 
+static int tb_decimal(const char **p, const char *end, uint64_t max, uint64_t *out) {
+    const char *s = *p;
+    uint64_t value = 0;
+    while (s < end && *s >= '0' && *s <= '9') {
+        unsigned digit = (unsigned)(*s - '0');
+        if (value > max / 10 || (value == max / 10 && digit > max % 10)) return 0;
+        value = value * 10 + digit;
+        s++;
+    }
+    if (s == *p) return 0;
+    *p = s;
+    *out = value;
+    return 1;
+}
+
 static UV tb_uint_nomg(pTHX_ SV *sv, UV max, const char *name) {
     if (SvIOK(sv)) {
         if ((SvIsUV(sv) || SvIVX(sv) >= 0) && SvUVX(sv) <= max) return SvUVX(sv);
     } else if (SvOK(sv)) {
         STRLEN len;
         const char *str = SvPV_nomg(sv, len);
-        UV value = 0;
-        for (STRLEN i = 0; i < len; i++) {
-            unsigned digit = (unsigned char)str[i] - (unsigned)'0';
-            if (digit > 9 || value > max / 10 || (value == max / 10 && digit > max % 10))
-                break;
-            value = value * 10 + digit;
-            if (i + 1 == len) return value;
-        }
+        const char *end = str + len;
+        uint64_t value;
+        if (tb_decimal(&str, end, max, &value) && str == end) return (UV)value;
     }
     croak("%s must be an integer between 0 and %" UVuf, name, max);
 }
@@ -97,16 +107,13 @@ static SV *tb_object(pTHX_ HV *stash, TbHandle *h) {
     return sv_bless(ref, stash);
 }
 
-static SV *tb_construct(pTHX_ I32 ax, I32 items, int memfd) {
-    const char *who = memfd ? TB_CLASS "->new_memfd" : TB_CLASS "->new";
-    if ((items - 4) % 2) croak("%s: expected key/value options", who);
-    HV *stash = gv_stashsv(ST(0), GV_ADD);
-    STRLEN len;
-    const char *name = SvPVbyte(ST(2), len);
-    int dtype = tb_dtype_from_name(name, len);
-    if (dtype < 0) croak("%s: unknown dtype", who);
-    TbLayout layout = { .dtype = (uint32_t)dtype, .slots = 3, .keep = 1 };
-    SV *shape = ST(3);
+static const char *tb_arg_bytes(pTHX_ SV *sv, STRLEN *len) {
+    SV *copy = sv_2mortal(newSVsv(sv));
+    *len = 0;
+    return SvOK(copy) ? SvPVbyte(copy, *len) : NULL;
+}
+
+static void tb_shape_arg(pTHX_ TbLayout *layout, SV *shape, const char *who) {
     SvGETMAGIC(shape);
     if (!SvROK(shape) || SvTYPE(SvRV(shape)) != SVt_PVAV)
         croak("%s: shape must be an array reference", who);
@@ -114,22 +121,97 @@ static SV *tb_construct(pTHX_ I32 ax, I32 items, int memfd) {
     SSize_t last = av_len(dims);
     if (last < 0 || last >= TB_MAX_DIMS)
         croak("%s: shape must have between 1 and %d dimensions", who, TB_MAX_DIMS);
-    layout.ndim = (uint32_t)(last + 1);
-    for (uint32_t i = 0; i < layout.ndim; i++) {
+    layout->ndim = (uint32_t)(last + 1);
+    for (uint32_t i = 0; i < layout->ndim; i++) {
         SV **entry = av_fetch(dims, i, 0);
         if (!entry) croak("%s: missing dimension", who);
-        layout.shape[i] = tb_uint(aTHX_ *entry, UV_MAX, "dimension");
-        if (!layout.shape[i]) croak("%s: dimensions must be >= 1", who);
+        layout->shape[i] = tb_uint(aTHX_ *entry, UV_MAX, "dimension");
+        if (!layout->shape[i]) croak("%s: dimensions must be >= 1", who);
     }
+}
+
+static int tb_parse_type(TbField *f, const char *type, size_t len, const char *who) {
+    const char *end = type + len;
+    const char *bracket = memchr(type, '[', len);
+    size_t base_len = bracket ? (size_t)(bracket - type) : len;
+    if (base_len == 3 && !memcmp(type, "str", 3))
+        croak("%s: str[N] is not supported in frame layouts", who);
+    int dtype = tb_dtype_from_name(type, base_len);
+    if (dtype < 0) return 0;
+    f->dtype = (uint8_t)dtype;
+    if (!bracket) return 1;
+
+    const char *p = bracket + 1;
+    for (;;) {
+        if (f->ndim == TB_MAX_DIMS || p == end || *p == '0' ||
+            !tb_decimal(&p, end, UINT64_MAX, &f->shape[f->ndim])) return 0;
+        f->ndim++;
+        if (p == end || *p != ',') break;
+        p++;
+    }
+    return end - p == 1 && *p == ']';
+}
+
+static void tb_layout_arg(pTHX_ TbGeometry *geo, AV *av, const char *who) {
+    SSize_t last = av_len(av);
+    if (last < 1 || last >= 2 * TB_MAX_FIELDS || !(last & 1))
+        croak("%s: layout must contain 1 to %d name/type pairs", who, TB_MAX_FIELDS);
+    geo->nfields = (uint32_t)(last + 1) / 2;
+    size_t bytes = geo->nfields * sizeof(TbField);
+    SV *storage = sv_2mortal(newSV(0));
+    SvUPGRADE(storage, SVt_PV);
+    geo->fields = (TbField *)SvGROW(storage, bytes + 1);
+    memset(geo->fields, 0, bytes);
+    for (uint32_t i = 0; i < geo->nfields; i++) {
+        TbField *f = &geo->fields[i];
+        SV **entry = av_fetch(av, 2 * i, 0);
+        STRLEN len;
+        const char *name = entry ? tb_arg_bytes(aTHX_ *entry, &len) : NULL;
+        if (!name || !len || len > TB_MAX_NAME || memchr(name, 0, len))
+            croak("%s: invalid field name", who);
+        memcpy(f->name, name, len);
+        f->name_len = (uint16_t)len;
+        entry = av_fetch(av, 2 * i + 1, 0);
+        const char *type = entry ? tb_arg_bytes(aTHX_ *entry, &len) : NULL;
+        if (!type || !tb_parse_type(f, type, len, who))
+            croak("%s: invalid type for '%s'", who, f->name);
+    }
+}
+
+static SV *tb_construct(pTHX_ I32 ax, I32 items, int memfd) {
+    const char *who = memfd ? TB_CLASS "->new_memfd" : TB_CLASS "->new";
+    HV *stash = gv_stashsv(ST(0), GV_ADD);
+    SV *spec = sv_2mortal(newSVsv(ST(2)));
+    int attach = !SvOK(spec);
+    int structured = SvROK(spec) && SvTYPE(SvRV(spec)) == SVt_PVAV;
+    I32 first_opt = attach || structured ? 3 : 4;
+    if (items < first_opt || (items - first_opt) % 2)
+        croak("%s: expected key/value options", who);
+    if (attach && memfd) croak("%s: dtype and shape or layout required", who);
+
+    TbGeometry geo = { .layout = { .slots = 3, .keep = 1 } };
+    STRLEN len;
+    if (structured) {
+        tb_layout_arg(aTHX_ &geo, (AV *)SvRV(spec), who);
+    } else if (!attach) {
+        const char *name = SvPVbyte(spec, len);
+        int dtype = tb_dtype_from_name(name, len);
+        if (dtype < 0) croak("%s: unknown dtype", who);
+        geo.layout.dtype = (uint32_t)dtype;
+        tb_shape_arg(aTHX_ &geo.layout, ST(3), who);
+    }
+
     mode_t mode = 0600;
-    int auto_notify = 0;
-    for (I32 i = 4; i < items; i += 2) {
+    int auto_notify = 0, have_slots = 0, have_keep = 0;
+    for (I32 i = first_opt; i < items; i += 2) {
         const char *key = SvPVbyte(ST(i), len);
-        if (len == 5 && memcmp(key, "slots", 5) == 0)
-            layout.slots = (uint32_t)tb_uint(aTHX_ ST(i + 1), TB_MAX_SLOTS, "slots");
-        else if (len == 4 && memcmp(key, "keep", 4) == 0)
-            layout.keep = (uint32_t)tb_uint(aTHX_ ST(i + 1), TB_MAX_SLOTS, "keep");
-        else if (len == 4 && memcmp(key, "mode", 4) == 0)
+        if (len == 5 && memcmp(key, "slots", 5) == 0) {
+            geo.layout.slots = (uint32_t)tb_uint(aTHX_ ST(i + 1), TB_MAX_SLOTS, "slots");
+            have_slots = 1;
+        } else if (len == 4 && memcmp(key, "keep", 4) == 0) {
+            geo.layout.keep = (uint32_t)tb_uint(aTHX_ ST(i + 1), TB_MAX_SLOTS, "keep");
+            have_keep = 1;
+        } else if (len == 4 && memcmp(key, "mode", 4) == 0)
             mode = (mode_t)tb_uint(aTHX_ ST(i + 1), 0777, "file mode");
         else if (len == 6 && memcmp(key, "notify", 6) == 0)
             auto_notify = SvTRUE(ST(i + 1));
@@ -137,12 +219,16 @@ static SV *tb_construct(pTHX_ I32 ax, I32 items, int memfd) {
             croak("%s: unknown option '%s'", who, key);
     }
     char errbuf[TB_ERR_BUFLEN];
-    TbGeometry geo;
-    if (!tb_geometry(&geo, &layout, errbuf)) croak("%s: %s", who, errbuf);
+    if (!attach && !tb_geometry(&geo, 0, errbuf)) croak("%s: %s", who, errbuf);
     const char *label = tb_label(aTHX_ ST(1));
     TbHandle *h = memfd ? tb_create_memfd(label, &geo, auto_notify, errbuf)
-                        : tb_create(label, &geo, mode, auto_notify, errbuf);
+                        : tb_create(label, attach ? NULL : &geo, mode, auto_notify, errbuf);
     if (!h) croak("%s: %s", who, errbuf);
+    if (attach && ((have_slots && geo.layout.slots != h->geo.layout.slots) ||
+                   (have_keep && geo.layout.keep != h->geo.layout.keep))) {
+        tb_destroy(h);
+        croak("%s: triple buffer geometry mismatch", who);
+    }
     return tb_object(aTHX_ stash, h);
 }
 
@@ -165,6 +251,63 @@ static void tb_need_view(pTHX_ TbHandle *h, unsigned slot) {
         croak("slot is not claimed or held");
 }
 
+static const TbField *tb_named_field(pTHX_ TbHandle *h, const char *name, STRLEN len,
+                                     const char *who) {
+    const TbField *f = tb_find_field(&h->geo, h->geo.nfields, name, len);
+    if (!f) croak("%s: unknown field '%s'", who, name);
+    return f;
+}
+
+#define FIELD_ARG(sv, who) \
+    STRLEN name_len; \
+    const char *name = (sv) ? tb_arg_bytes(aTHX_ (sv), &name_len) : NULL; \
+    REEXTRACT(self); \
+    const TbField *field = name ? tb_named_field(aTHX_ h, name, name_len, who) : NULL
+
+static uint64_t tb_encode_numeric(pTHX_ uint8_t dtype, SV *sv) {
+    SvGETMAGIC(sv);
+    if (dtype == TB_F32) {
+        float value = (float)SvNV_nomg(sv);
+        uint32_t bits;
+        memcpy(&bits, &value, sizeof bits);
+        return bits;
+    }
+    if (dtype == TB_F64) {
+        double value = (double)SvNV_nomg(sv);
+        uint64_t bits;
+        memcpy(&bits, &value, sizeof bits);
+        return bits;
+    }
+    return dtype <= TB_I8 ? (uint64_t)SvIV_nomg(sv) : (uint64_t)SvUV_nomg(sv);
+}
+
+static SV *tb_decode_numeric(pTHX_ uint8_t dtype, const char *data) {
+    uint64_t bits = 0;
+    memcpy(&bits, data, tb_itemsize_tab[dtype]);
+    switch (dtype) {
+        case TB_I8:  return newSViv((int8_t)bits);
+        case TB_I16: return newSViv((int16_t)bits);
+        case TB_I32: return newSViv((int32_t)bits);
+        case TB_I64: return newSViv((int64_t)bits);
+        case TB_U8:  return newSVuv((uint8_t)bits);
+        case TB_U16: return newSVuv((uint16_t)bits);
+        case TB_U32: return newSVuv((uint32_t)bits);
+        case TB_U64: return newSVuv(bits);
+        case TB_F32: {
+            uint32_t raw = (uint32_t)bits;
+            float value;
+            memcpy(&value, &raw, sizeof value);
+            return newSVnv(value);
+        }
+        case TB_F64: {
+            double value;
+            memcpy(&value, &bits, sizeof value);
+            return newSVnv(value);
+        }
+    }
+    return &PL_sv_undef;
+}
+
 static int tb_acquire_frames(pTHX_ TbHandle *h, UV n, TbAcquired *frames) {
     tb_refresh_pid(h);
     unsigned limit = n < h->geo.layout.keep ? (unsigned)n : h->geo.layout.keep;
@@ -182,23 +325,39 @@ static AV *tb_shape_av(pTHX_ TbHandle *h) {
     return shape;
 }
 
+static SV *tb_layout_sv(pTHX_ TbHandle *h) {
+    if (!h->geo.nfields) return &PL_sv_undef;
+    AV *av = newAV();
+    av_extend(av, 2 * h->geo.nfields - 1);
+    for (uint32_t i = 0; i < h->geo.nfields; i++) {
+        const TbField *f = &h->geo.fields[i];
+        SV *type = newSVpv(tb_name_tab[f->dtype], 0);
+        if (f->ndim) {
+            for (uint8_t j = 0; j < f->ndim; j++)
+                sv_catpvf(type, "%c%" UVuf, j ? ',' : '[', (UV)f->shape[j]);
+            sv_catpvs(type, "]");
+        }
+        av_push(av, newSVpvn(f->name, f->name_len));
+        av_push(av, type);
+    }
+    return newRV_noinc((SV *)av);
+}
+
 MODULE = Data::TripleBuffer::Shared  PACKAGE = Data::TripleBuffer::Shared
 
 PROTOTYPES: DISABLE
 
 SV *
-new(class, label, dtype, shape, ...)
+new(class, label, spec, ...)
     SV *class
     SV *label
-    SV *dtype
-    SV *shape
+    SV *spec
   ALIAS:
     new_memfd = 1
   CODE:
     PERL_UNUSED_VAR(class);
     PERL_UNUSED_VAR(label);
-    PERL_UNUSED_VAR(dtype);
-    PERL_UNUSED_VAR(shape);
+    PERL_UNUSED_VAR(spec);
     RETVAL = tb_construct(aTHX_ ax, items, ix);
   OUTPUT:
     RETVAL
@@ -344,19 +503,67 @@ release(self, slotsv)
     tb_release(h, slot);
 
 UV
-ptr(self, slotsv)
+ptr(self, slotsv, namesv = NULL)
     SV *self
     SV *slotsv
+    SV *namesv
   PREINIT:
     EXTRACT(self);
   CODE:
     UV raw = tb_uint(aTHX_ slotsv, UV_MAX, "slot");
-    REEXTRACT(self);
+    FIELD_ARG(namesv, "ptr");
     unsigned slot = tb_slot(aTHX_ h, raw);
     tb_need_view(aTHX_ h, slot);
-    RETVAL = PTR2UV(tb_data(h, slot));
+    RETVAL = PTR2UV(tb_data(h, slot) + (field ? field->offset : 0));
   OUTPUT:
     RETVAL
+
+SV *
+get(self, slotsv, namesv)
+    SV *self
+    SV *slotsv
+    SV *namesv
+  PREINIT:
+    EXTRACT(self);
+  CODE:
+    UV raw = tb_uint(aTHX_ slotsv, UV_MAX, "slot");
+    FIELD_ARG(namesv, "get");
+    if (!field) croak("get: field name required");
+    unsigned slot = tb_slot(aTHX_ h, raw);
+    tb_need_view(aTHX_ h, slot);
+    const char *data = tb_data(h, slot) + field->offset;
+    RETVAL = field->ndim ? newSVpvn(data, field->bytes)
+                        : tb_decode_numeric(aTHX_ field->dtype, data);
+  OUTPUT:
+    RETVAL
+
+void
+set(self, slotsv, namesv, value)
+    SV *self
+    SV *slotsv
+    SV *namesv
+    SV *value
+  PREINIT:
+    EXTRACT(self);
+  CODE:
+    UV raw = tb_uint(aTHX_ slotsv, UV_MAX, "slot");
+    FIELD_ARG(namesv, "set");
+    if (!field) croak("set: field name required");
+    unsigned slot = tb_slot(aTHX_ h, raw);
+    tb_need_claim(aTHX_ h, slot);
+    uint64_t bits;
+    STRLEN len = field->bytes;
+    const char *data = (const char *)&bits;
+    if (field->ndim)
+        data = SvPVbyte(value, len);
+    else
+        bits = tb_encode_numeric(aTHX_ field->dtype, value);
+    REEXTRACT(self);
+    slot = tb_slot(aTHX_ h, raw);
+    tb_need_claim(aTHX_ h, slot);
+    if (len != field->bytes)
+        croak("set: expected %" UVuf " bytes, got %" UVuf, (UV)field->bytes, (UV)len);
+    memcpy(tb_data(h, slot) + field->offset, data, len);
 
 SV *
 read(self, slotsv)
@@ -406,15 +613,17 @@ built_with_pdl()
     RETVAL
 
 SV *
-as_pdl_alias(self, slotsv)
+as_pdl_alias(self, slotsv, namesv = NULL)
     SV *self
     SV *slotsv
+    SV *namesv
   PREINIT:
     EXTRACT(self);
   CODE:
-#ifdef HAVE_PDL
     UV raw = tb_uint(aTHX_ slotsv, UV_MAX, "slot");
-    REEXTRACT(self);
+    FIELD_ARG(namesv, "as_pdl_alias");
+    if (!field && h->geo.nfields) croak("as_pdl_alias: field name required for a layout frame");
+#ifdef HAVE_PDL
     unsigned slot = tb_slot(aTHX_ h, raw);
     tb_need_view(aTHX_ h, slot);
     Core *core = tb_boot_pdl(aTHX);
@@ -422,18 +631,19 @@ as_pdl_alias(self, slotsv)
     slot = tb_slot(aTHX_ h, raw);
     tb_need_view(aTHX_ h, slot);
     PDL_Indx dims[TB_MAX_DIMS];
-    unsigned nd = h->geo.layout.ndim;
-    for (unsigned i = 0; i < nd; i++) dims[i] = (PDL_Indx)h->geo.layout.shape[nd - 1 - i];
+    unsigned nd = field ? field->ndim : h->geo.layout.ndim;
+    const uint64_t *shape = field ? field->shape : h->geo.layout.shape;
+    for (unsigned i = 0; i < nd; i++) dims[i] = (PDL_Indx)shape[nd - 1 - i];
     pdl *p = core->pdlnew();
     if (!p) croak(TB_CLASS ": PDL->pdlnew failed");
-    p->datatype = tb_pdl_types[h->geo.layout.dtype];
+    p->datatype = tb_pdl_types[field ? field->dtype : h->geo.layout.dtype];
     pdl_error err = core->setdims(p, dims, (PDL_Indx)nd);
     if (err.error) {
         core->destroy(p);
         croak(TB_CLASS ": PDL->setdims failed");
     }
-    p->data = tb_data(h, slot);
-    p->nbytes = (PDL_Indx)h->geo.frame_bytes;
+    p->data = tb_data(h, slot) + (field ? field->offset : 0);
+    p->nbytes = (PDL_Indx)(field ? field->bytes : h->geo.frame_bytes);
     p->state |= PDL_DONTTOUCHDATA | PDL_ALLOCATED;
     if (h->claimed != (int)slot) p->state |= PDL_READONLY;
     SV *owner = newSVsv(self);
@@ -446,7 +656,7 @@ as_pdl_alias(self, slotsv)
     RETVAL = newSV(0);
     core->SetSV_PDL(RETVAL, p);
 #else
-    PERL_UNUSED_VAR(slotsv);
+    PERL_UNUSED_VAR(raw);
     croak(TB_CLASS ": as_pdl_alias needs the module built with PDL installed");
     RETVAL = &PL_sv_undef;
 #endif
@@ -503,32 +713,66 @@ seq(self)
         case 1: RETVAL = h->geo.layout.slots; break;
         case 2: RETVAL = h->geo.layout.keep; break;
         case 3: RETVAL = (UV)h->geo.frame_bytes; break;
-        case 4: RETVAL = tb_itemsize_tab[h->geo.layout.dtype]; break;
+        case 4:
+            if (h->geo.nfields) croak("itemsize: layout frames have no single element size");
+            RETVAL = tb_itemsize_tab[h->geo.layout.dtype];
+            break;
         default: RETVAL = (UV)tb_seq(h); break;
     }
   OUTPUT:
     RETVAL
 
 SV *
-dtype(self)
+dtype(self, namesv = NULL)
     SV *self
+    SV *namesv
   PREINIT:
     EXTRACT(self);
   CODE:
-    RETVAL = newSVpv(tb_name_tab[h->geo.layout.dtype], 0);
+    FIELD_ARG(namesv, "dtype");
+    if (!field && h->geo.nfields) croak("dtype: field name required for a layout frame");
+    RETVAL = newSVpv(tb_name_tab[field ? field->dtype : h->geo.layout.dtype], 0);
   OUTPUT:
     RETVAL
 
 void
-shape(self)
+shape(self, namesv = NULL)
+    SV *self
+    SV *namesv
+  PREINIT:
+    EXTRACT(self);
+  PPCODE:
+    FIELD_ARG(namesv, "shape");
+    if (!field && h->geo.nfields) croak("shape: field name required for a layout frame");
+    unsigned nd = field ? field->ndim : h->geo.layout.ndim;
+    const uint64_t *dims = field ? field->shape : h->geo.layout.shape;
+    SP = PL_stack_base + ax - 1;
+    EXTEND(SP, nd);
+    for (unsigned i = 0; i < nd; i++)
+        PUSHs(sv_2mortal(newSVuv((UV)dims[i])));
+
+void
+fields(self)
     SV *self
   PREINIT:
     EXTRACT(self);
   PPCODE:
     SP = PL_stack_base + ax - 1;
-    EXTEND(SP, h->geo.layout.ndim);
-    for (unsigned i = 0; i < h->geo.layout.ndim; i++)
-        PUSHs(sv_2mortal(newSVuv((UV)h->geo.layout.shape[i])));
+    EXTEND(SP, h->geo.nfields);
+    for (uint32_t i = 0; i < h->geo.nfields; i++) {
+        const TbField *f = &h->geo.fields[i];
+        PUSHs(sv_2mortal(newSVpvn(f->name, f->name_len)));
+    }
+
+SV *
+layout(self)
+    SV *self
+  PREINIT:
+    EXTRACT(self);
+  CODE:
+    RETVAL = tb_layout_sv(aTHX_ h);
+  OUTPUT:
+    RETVAL
 
 SV *
 path(self)
@@ -655,9 +899,16 @@ stats(self)
     hv_stores(hv, "published", newSVuv((UV)seq));
     hv_stores(hv, "slots", newSVuv(h->geo.layout.slots));
     hv_stores(hv, "keep", newSVuv(h->geo.layout.keep));
-    hv_stores(hv, "dtype", newSVpv(tb_name_tab[h->geo.layout.dtype], 0));
-    hv_stores(hv, "shape", newRV_noinc((SV *)tb_shape_av(aTHX_ h)));
-    hv_stores(hv, "itemsize", newSVuv(tb_itemsize_tab[h->geo.layout.dtype]));
+    if (h->geo.nfields) {
+        hv_stores(hv, "layout", tb_layout_sv(aTHX_ h));
+        hv_stores(hv, "dtype", newSV(0));
+        hv_stores(hv, "shape", newSV(0));
+        hv_stores(hv, "itemsize", newSV(0));
+    } else {
+        hv_stores(hv, "dtype", newSVpv(tb_name_tab[h->geo.layout.dtype], 0));
+        hv_stores(hv, "shape", newRV_noinc((SV *)tb_shape_av(aTHX_ h)));
+        hv_stores(hv, "itemsize", newSVuv(tb_itemsize_tab[h->geo.layout.dtype]));
+    }
     hv_stores(hv, "frame_bytes", newSVuv((UV)h->geo.frame_bytes));
     hv_stores(hv, "claims_failed", newSVuv((UV)__atomic_load_n(&hdr->claims_failed, __ATOMIC_RELAXED)));
     hv_stores(hv, "recoveries", newSVuv((UV)__atomic_load_n(&hdr->recoveries, __ATOMIC_RELAXED)));

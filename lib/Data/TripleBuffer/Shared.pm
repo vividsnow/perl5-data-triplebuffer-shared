@@ -1,7 +1,7 @@
 package Data::TripleBuffer::Shared;
 use strict;
 use warnings;
-our $VERSION = '0.01';
+our $VERSION = '0.02';
 require XSLoader;
 XSLoader::load('Data::TripleBuffer::Shared', $VERSION);
 
@@ -35,6 +35,11 @@ Data::TripleBuffer::Shared - shared-memory publication of bulk numeric frames on
         $tb->release($slot);
     }
 
+    my $record = Data::TripleBuffer::Shared->new(undef, [point => 'f32[2]', count => 'i32']);
+    my $slot = $record->writer_slot;
+    $record->set($slot, 'point', pack('f*', 10, 20));
+    $record->set($slot, 'count', 1); $record->publish($slot, time);
+
 =head1 DESCRIPTION
 
 A shared mmap of fixed-size, typed frame slots. A writer can fill a slot
@@ -47,24 +52,35 @@ Frame elements are in native binary representation and row-major order.
 Each frame starts on a 64-byte boundary, or a system page boundary when
 the frame is at least 4096 bytes.
 
+=head2 Struct-layout frames
+
+A frame can contain an ordered layout of named numeric fields, all published
+together. Give alternating names and types, as in L<Data::Struct::Shared>.
+Use 1 to 4096 unique names of 1 to 255 bytes without NULs. A bare dtype is a
+scalar. Append 1 to 8 positive decimal dimensions for an array, as in
+C<f32[32768,3]>. String fields are unsupported. Each field starts on a
+64-byte boundary. Single-dtype files remain compatible with release 0.01.
+
 =head1 METHODS
 
 =head2 Constructors
 
 =over
 
-=item C<new($path, $dtype, \@shape, %opt)>
+=item C<new($path, $dtype, \@shape, %opt)>, C<new($path, \@layout, %opt)> or C<new($path, undef, %opt)>
 
 Create or attach a file-backed buffer. Pass C<undef> for a shared anonymous
 mapping inherited across fork. An existing file must match the requested
-dtype, shape, slots and keep. An owned file with zero magic is reinitialized
+geometry. Pass C<undef> as the second argument to attach to an existing path
+using its stored geometry. Any explicit C<slots> or C<keep> must match.
+With a dtype and shape or layout, an owned file with zero magic is reinitialized
 as an interrupted creation. Options are C<slots> (3 to 64, default 3),
 C<keep> (1 to slots minus 2, default 1), C<mode> (new file permissions,
 default 0600), and C<notify> (enable automatic eventfd notification on
 this handle, default false). Dtypes are C<f32>, C<f64>, and C<i8>, C<i16>,
 C<i32>, C<i64>, C<u8>, C<u16>, C<u32>, C<u64>. Give 1 to 8 positive dimensions.
 
-=item C<new_memfd($name, $dtype, \@shape, %opt)>
+=item C<new_memfd($name, $dtype, \@shape, %opt)> or C<new_memfd($name, \@layout, %opt)>
 
 Create a memfd-backed buffer. Pass C<undef> for the default label. Uses
 the same options as C<new>; C<mode> applies only to path-backed files.
@@ -72,7 +88,8 @@ the same options as C<new>; C<mode> applies only to path-backed files.
 =item C<new_from_fd($fd)>
 
 Attach to an existing writable buffer through a duplicated close-on-exec
-descriptor. Geometry comes from the file. The caller retains its descriptor.
+descriptor. Geometry, including any layout, comes from the file. The caller
+retains its descriptor.
 
 =back
 
@@ -89,8 +106,13 @@ claim returns C<undef> immediately.
 
 =item C<write($slot, $bytes)>
 
-Copy exactly C<frame_bytes> bytes into a slot claimed by this handle.
-Returns the byte count.
+Copy exactly C<frame_bytes> bytes into a slot claimed by this handle,
+including any padding between fields. Returns the byte count.
+
+=item C<set($slot, $name, $value)>
+
+Write a number or exact-length packed array bytes to a named field in a
+slot claimed by this handle. Integer values use the low bits of the field width.
 
 =item C<publish($slot, $timestamp)>
 
@@ -119,7 +141,13 @@ snapshot and return C<[$slot, $seq, $timestamp]> arrayrefs, newest first.
 
 =item C<read($slot)>
 
-Return a byte copy of a frame pinned by this handle.
+Return a byte copy of a frame pinned by this handle, including any padding
+between fields.
+
+=item C<get($slot, $name)>
+
+Return the number or packed array bytes from a named field in a claimed or
+pinned slot.
 
 =item C<release($slot)>
 
@@ -138,13 +166,22 @@ indefinitely.
 
 =over
 
-=item C<dtype()>
+=item C<dtype([$name])>
 
-Return the element type name.
+Return the element type name. A layout frame requires a field name.
 
-=item C<shape()>
+=item C<shape([$name])>
 
-Return the dimensions as a list, slowest axis first.
+Return the dimensions as a list, slowest axis first. A layout frame requires
+a field name. A scalar field has an empty shape.
+
+=item C<fields()>
+
+Return the field names in layout order, or an empty list for a single dtype.
+
+=item C<layout()>
+
+Return an arrayref of alternating names and types, or C<undef> for a single dtype.
 
 =item C<slots()>
 
@@ -160,7 +197,8 @@ Return the size in bytes of one frame.
 
 =item C<itemsize()>
 
-Return the size in bytes of one element.
+Return the size in bytes of one element in a single-dtype buffer. Croaks
+for layout frames.
 
 =item C<seq()>
 
@@ -175,11 +213,12 @@ Return the backing path, or C<undef> for an anonymous or descriptor handle.
 Return the handle's owned backing descriptor, or -1 for a path or anonymous
 handle. Duplicate the descriptor if you need independent ownership.
 
-=item C<ptr($slot)>
+=item C<ptr($slot [, $name])>
 
-Return the address of a claimed or pinned frame. Treat pinned addresses
-as read-only. Finish all uses of the address, including external consumers,
-before publishing, aborting or releasing the corresponding slot.
+Return the address of a claimed or pinned frame, or of the named field
+within it. Treat pinned addresses as read-only. Finish all uses of the
+address, including external consumers, before publishing, aborting or
+releasing the corresponding slot.
 
 =back
 
@@ -239,7 +278,8 @@ Return a hashref with C<slots>, C<keep>, C<dtype>, C<shape> (arrayref),
 C<itemsize>, C<frame_bytes>, C<seq>, C<published> (publication count),
 C<claims_failed> (C<writer_slot> calls returning C<undef>), C<recoveries>
 (owners reclaimed), and C<readers> (reader records with pins, including
-dead owners until reaped).
+dead owners until reaped). For layout frames, C<layout> describes the
+fields and C<dtype>, C<shape> and C<itemsize> are C<undef>.
 
 =back
 
@@ -247,12 +287,13 @@ dead owners until reaped).
 
 =over
 
-=item C<as_pdl_alias($slot)>
+=item C<as_pdl_alias($slot [, $name])>
 
-Return a zero-copy PDL ndarray over a claimed or pinned frame, with the
-dimensions reversed for PDL. Requires PDL 2.100 or later at build time and
-a matching PDL C API at runtime. The alias keeps the mapping alive. Treat
-pinned aliases as read-only and finish using the alias and its views before
+Return a zero-copy PDL ndarray over a claimed or pinned frame. A layout
+frame requires a field name. Dimensions are reversed for PDL, and a scalar
+field gives a zero-dimensional ndarray. Requires PDL 2.100 or later at
+build time and a matching PDL C API at runtime. The alias keeps the mapping
+alive. Treat pinned aliases as read-only and finish using the alias and its views before
 publishing, aborting or releasing. C<get_dataref> on the alias caches a copy on
 first use; read current data with piddle operations or C<read>.
 
